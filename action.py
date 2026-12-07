@@ -246,6 +246,98 @@ def shorten_rev(rev):
     return rev
 
 
+def resolve_sha(repo, rev):
+    # Resolve a revision (SHA, branch or tag) to a full commit SHA so that
+    # links remain stable even if the branch/tag moves later on.
+    if is_sha(rev):
+        return rev
+    try:
+        return repo.get_commit(rev).sha
+    except GithubException as e:
+        log(f'resolve_sha: unable to resolve {rev}: {e}')
+        return rev
+
+
+def fmt_pr_diff(repo, old_rev, pr):
+    # Diff link for a project whose new revision points to a Pull Request.
+    #
+    # The PR's own "files" view shows the diff between the PR base and the PR
+    # head, but the PR base is not necessarily the revision the manifest
+    # currently points to. Instead, link to the diff between the revision in
+    # the current manifest and the PR HEAD, which is what the manifest update
+    # actually brings in.
+    if not old_rev:
+        # Added project: there is nothing to compare against
+        return f'[{repo.full_name}#{pr.number}/files]({pr.html_url}/files)'
+
+    old_sha = resolve_sha(repo, old_rev)
+    head_sha = pr.head.sha
+    return (
+        f'[{repo.full_name}@{shorten_rev(old_sha)}..{shorten_rev(head_sha)}]'
+        + f'({repo.html_url}/compare/{old_sha}..{head_sha})'
+    )
+
+
+def get_pr_drift(repo, old_rev, pr):
+    # Compare the revision currently in the manifest with the base the PR's
+    # own diff is computed from, i.e. the merge-base of the PR's target branch
+    # and the PR head.
+    #
+    # Returns (pinned_sha, merge_base_sha, ahead_by, behind_by), where ahead_by
+    # is the number of commits in the PR base that are not in the manifest
+    # revision, and behind_by is the number of commits in the manifest
+    # revision that are not in the PR base. Returns None if this cannot be
+    # determined.
+    if not old_rev:
+        return None
+
+    pinned_sha = resolve_sha(repo, old_rev)
+    try:
+        mb_sha = repo.compare(pr.base.sha, pr.head.sha).merge_base_commit.sha
+        c = repo.compare(pinned_sha, mb_sha)
+    except GithubException as e:
+        log(f'get_pr_drift: unable to compare {old_rev} with {repo.full_name}#{pr.number}: {e}')
+        return None
+
+    return (pinned_sha, mb_sha, c.ahead_by, c.behind_by)
+
+
+def fmt_pr_drift_note(name, repo, pr, pinned_sha, mb_sha, ahead_by, behind_by):
+    # Note shown below the revision table when the PR revision is not just the
+    # PR's own diff on top of the revision currently in the manifest.
+    if not ahead_by and not behind_by:
+        return None
+
+    def commits(n):
+        return f'{n} commit{"s" if n > 1 else ""}'
+
+    pr_link = f'[{repo.full_name}#{pr.number}]({pr.html_url})'
+    mb_link = f'[`{shorten_rev(mb_sha)}`]({repo.html_url}/commit/{mb_sha})'
+    pinned_link = f'[`{shorten_rev(pinned_sha)}`]({repo.html_url}/commit/{pinned_sha})'
+
+    s = [
+        '> [!WARNING]' if behind_by else '> [!NOTE]',
+        f'> **{name}**: {pr_link} is based on {mb_link}, not on the revision currently '
+        + f'in the manifest ({pinned_link}).',
+    ]
+    if behind_by:
+        missing = f'[{commits(behind_by)}]({repo.html_url}/compare/{mb_sha}...{pinned_sha})'
+        s.append(
+            f'> - **Behind**: the PR branch lacks {missing} present in the current manifest '
+            + 'revision. Zephyr CI is running with the PR on top of an older version of the '
+            + 'module, so it may fail because of missing fixes rather than because of the '
+            + 'PR itself. Consider rebasing the module PR.'
+        )
+    if ahead_by:
+        extra = f'[{commits(ahead_by)}]({repo.html_url}/compare/{pinned_sha}...{mb_sha})'
+        s.append(
+            f'> - **Ahead**: besides the PR, the PR branch also includes {extra} not yet in the '
+            + 'current manifest revision. '
+            + 'Zephyr CI is testing these changes together with the PR.'
+        )
+    return '\n'.join(s)
+
+
 def request(token, url):
     header = {'Authorization': f'token {token}'}
     req = requests.get(url=url, headers=header)
@@ -627,6 +719,8 @@ def main():
     invalid_revs = 0
     unreachables = 0
     projdata = dict()
+    # Notes about PR revisions not based on the current manifest revision
+    pr_notes = list()
     # Link main PR to project PRs
     strs = list()
     if message:
@@ -672,7 +766,13 @@ def main():
         if p in pr_projs:
             pr = repo.get_pull(int(re_rev.match(new_rev)[1]))
             line += f'| {pr.html_url}{nr_note} '
-            line += f'| [{repo.full_name}#{pr.number}/files]' + f'({pr.html_url}/files) |'
+            line += f'| {fmt_pr_diff(repo, old_rev, pr)} |'
+            drift = get_pr_drift(repo, old_rev, pr)
+            log(f'{p[0]}: PR drift (pinned, merge-base, ahead, behind): {drift}')
+            if drift:
+                note = fmt_pr_drift_note(p[0], repo, pr, *drift)
+                if note:
+                    pr_notes.append(note)
             pdata.pr = pr
             # Store files changed
             pdata.files = [f for f in pr.get_files()]
@@ -704,6 +804,9 @@ def main():
 
         log(f'{p[0]}: {pdata}')
         strs.append(line)
+
+    for note in pr_notes:
+        strs.append(f'\n{note}')
 
     def _hashable(o):
         if isinstance(o, list):
