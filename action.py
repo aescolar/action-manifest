@@ -3,6 +3,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+#something
 # standard library imports only here
 import argparse
 import json
